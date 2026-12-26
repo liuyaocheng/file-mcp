@@ -1,0 +1,35 @@
+{
+  "name": "file-mcp",
+  "version": "0.2.0",
+  "description": "Text-only Hashline MCP for code agents",
+  "type": "module",
+  "bin": {
+    "file-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "AGENTS.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "node src/index.ts",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "bench": "npm run build && node benchmarks/workspace.mjs",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ignore": "^7.0.5",
+    "picomatch": "^4.0.3",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/picomatch": "^4.0.0",
+    "typescript": "~5.9.3"
+  }
+}
