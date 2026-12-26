@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
+import {changed,checkCancelled} from './request.ts';
 
 export const root = await fs.realpath(process.argv[2] ?? process.cwd());
 if (!(await fs.stat(root)).isDirectory()) throw Error('Expected a workspace directory');
@@ -24,6 +25,7 @@ export async function resolve(input: string, createParents = false) {
     let st = await fs.lstat(current).catch(e => { if (!missing(e)) throw e; });
     if (!st && current !== target && createParents) {
       await fs.mkdir(current);
+      changed();
       st = await fs.lstat(current);
     }
     if (!st) continue;
@@ -64,14 +66,21 @@ export async function verify(file: string, expected: string) {
 }
 
 // Stream large files. Small files take one read and a single decode.
-export async function* chunks(file: string, needles?: Buffer[]) {
+export type Checkpoint={line:number,offset:number,encoding:string};
+export async function* chunks(file: string, needles?: Buffer[], metadata?:(encoding:string,bom:number)=>void, seek?:Checkpoint) {
+  checkCancelled();
   textPath(file);
   const handle = await fs.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const size = (await handle.stat()).size;
-    if (size <= 256 * 1024) {
+    function detect(buf:Buffer) {
+      const enc=encoding(buf);
+      metadata?.(enc,enc!=='utf-8'?2:buf.subarray(0,3).equals(Buffer.from([239,187,191]))?3:0);
+      return enc;
+    }
+    if (size <= 256 * 1024 && !seek) {
       const buf = await handle.readFile();
-      const enc = encoding(buf);
+      const enc = detect(buf);
       // A missing UTF-8 literal can be rejected without building any strings or line arrays.
       if (needles && enc === 'utf-8' && !needles.some(needle=>buf.includes(needle))) {
         if (!isUtf8(buf)) throw Error('[UNSUPPORTED_ENCODING] Expected UTF-8 or UTF-16 with BOM.');
@@ -80,21 +89,50 @@ export async function* chunks(file: string, needles?: Buffer[]) {
       yield decode(new TextDecoder(enc, {fatal:true}), buf);
       return;
     }
-    let decoder: TextDecoder | undefined;
-    for await (const buf of handle.createReadStream({autoClose:false, highWaterMark:128 * 1024})) {
-      decoder ??= new TextDecoder(encoding(buf), {fatal:true});
+    let decoder=seek?new TextDecoder(seek.encoding,{fatal:true,ignoreBOM:true}):undefined;
+    for await (const buf of handle.createReadStream({autoClose:false, start:seek?.offset??0,highWaterMark:128 * 1024})) {
+      checkCancelled();
+      decoder ??= new TextDecoder(detect(buf), {fatal:true});
       yield decode(decoder, buf, true);
     }
     if (decoder) yield decode(decoder, Buffer.alloc(0));
   } finally { await handle.close(); }
 }
-export async function* blocks(file: string, needles?: Buffer[]) {
-  let rest = '';
-  for await (const chunk of chunks(file,needles)) {
+// Sparse positions are version-bound and contain no file contents. Checkpoint only
+// at line boundaries, never inside a UTF-8 sequence or UTF-16 surrogate pair.
+const lineIndexes=new Map<string,{version:string,points:Map<number,Checkpoint>}>();
+export function nearest(file:string,version:string,line:number) {
+  const index=lineIndexes.get(file);
+  if(index?.version!==version) return;
+  let best:Checkpoint|undefined;
+  for(const p of index.points.values()) if(p.line<=line && (!best || p.line>best.line)) best=p;
+  return best;
+}
+export async function* blocks(file: string, needles?: Buffer[], version?:string, seek?:Checkpoint) {
+  let rest='',encoding=seek?.encoding??'utf-8',offset=seek?.offset??0,line=seek?.line??1;
+  const indexed=version && Number(version.split(':')[2])>256*1024;
+  const meta=(enc:string,bom:number)=>{encoding=enc;offset=bom;};
+  for await (const chunk of chunks(file,needles,meta,seek)) {
     const lines = chunk.split('\n');
     if (rest) lines[0]=rest+lines[0];
     rest = lines.pop()!;
     if (rest.length > 32 * 1024 * 1024) throw Error('Line exceeds 32 Mi UTF-16 code units');
+    if(indexed && lines.length) {
+      let index=lineIndexes.get(file);
+      if(index?.version!==version) {
+        if(lineIndexes.size>=32) lineIndexes.delete(lineIndexes.keys().next().value!);
+        lineIndexes.set(file,index={version,points:new Map()});
+      }
+      for(let i=0;i<lines.length;i++) {
+        if((line-1)%512===0 || i===0) {
+          if(index.points.size>=4096) index.points.delete(index.points.keys().next().value!);
+          const point={line,offset,encoding};
+          index.points.set(line,point);
+        }
+        offset+=encoding==='utf-8'?Buffer.byteLength(lines[i])+1:(lines[i].length+1)*2;
+        line++;
+      }
+    }
     yield lines;
   }
   if (rest) yield [rest];
@@ -129,5 +167,6 @@ export async function commit(file: string, data: Buffer, prior?: {version:string
       await verify(file, prior.version);
       await fs.rename(tmp, file);
     } else await fs.link(tmp, file); // publish only if the destination is still absent
+    changed();
   } finally { await fs.unlink(tmp).catch(() => {}); }
 }

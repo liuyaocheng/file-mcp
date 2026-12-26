@@ -166,7 +166,11 @@ test('pagination and filesOnly agree across search paths and regex workers',asyn
   for(const args of [{},{regex:true},{ignoreCase:true}]) {
     const q={path:'pages',queries:['hit'],...args};
     const s=await call('search',{...q,limit:3,offset:2,context:1});
-    assert.deepEqual(s.match(/hit\d/g),['hit3','hit1','hit2']);assert.match(s,/offset=5/);
+    // The adjacent skipped and next hits are visible context, but do not consume slots.
+    assert.deepEqual(s.match(/hit\d/g),['hit2','hit3','hit1','hit2','hit3']);
+    assert.match(s,/3 matching lines in 2 files/);assert.match(s,/offset=5/);
+    const page=JSON.parse(await call('search',{...q,limit:3,offset:2,context:1,format:'json'}));
+    assert.deepEqual(page.results.map(x=>x.matchLines),[[4],[1,3]]);
     const list=await call('search',{...q,filesOnly:true,limit:1,offset:1});
     assert.match(list,/pages\/b/);assert.doesNotMatch(list,/hit|pages\/[ac]/);assert.match(list,/offset=2/);
     const last=await call('search',{...q,limit:3,offset:6});
