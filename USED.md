@@ -11,8 +11,13 @@
 
 ## file-mcp 用法
 
-- 用 tree 浏览目录，用 find 按工作区相对路径的 Glob 查找文件。用 search 搜索内容，queries 是多个关键词的数组，匹配任意一个即可。
-- 用 read 读取一个或多个文本区间。行号从 1 开始，首尾都包含。负 start 表示读取末尾若干行。结果截断时缩小范围继续读取。
-- 用 edit 修改已有文本。直接复制 read、search 或最近一次 edit 返回的完整行锚点（如 12#ab34），不要猜测锚点。写入内容不带行号、哈希或分隔符。先确认需要替换的完整范围。
-- replace 的 start 和可选 end 指定首尾行，空字符串删除。insert 指定 before 或 after。同一个文件的修改合并为一组，全部引用修改前的行。遇到冲突先重新读取，再决定如何修改。
-- 用 write 创建新文本或填充空文件。用 manage 创建目录、移动和复制文本、删除文本文件或空目录。不要覆盖无关修改。
+- `tree` 浏览目录，`find` 用 `pattern` 数组按 Glob 查找文件。`stat` 传 `path` 查询类型、字节数、修改时间和权限。
+- `search` 按行匹配 `queries` 数组中的任一关键词。`include` 和 `exclude` 都是工作区相对路径的 Glob 数组，排除优先。`filesOnly: true` 只列文件名。
+- `tree`、`find`、`search` 支持 `limit`（1–2000）和 `offset`（从 0 开始）。看到 `[LIMIT] continue with offset=N` 时保留其他参数，传 `offset=N` 继续。
+- `read`、`edit`、`write` 都传 `files` 数组。`read` 的 `start` 和 `end` 为从 1 开始的行号，包含首尾。负 `start` 读取末尾若干行，此时省略 `end`。
+- 超长行用 `read` 分段读取，例如 `{"files":[{"path":"data.txt","start":2,"end":2,"column":0,"length":4096}]}`。行号必须相同，`length` 可取 1–8192。按返回的 `column` 续读。列号从 0 开始，按原行的 Unicode 码点计数。
+- `edit` 直接复制 `read`、`search` 或最近一次 `edit` 返回的完整锚点。示例 `{"files":[{"path":"data.txt","edits":[{"op":"replace","start":"2#ab12","content":"新内容"}]}]}` 中的锚点须替换为实际值。写入内容不带行号、哈希或分隔符。
+- `op` 为 `replace` 时，`start` 和可选 `end` 指定首尾整行，空字符串删除。`insert_before` 和 `insert_after` 在 `start` 行前或行后插入非空 `content`。
+- 局部修改用 `{"op":"replace_columns","start":"2#ab12","column":2,"length":1,"content":"新"}`，只修改已读范围，不能包含换行。`length` 为 0 时插入，空字符串删除指定内容。片段锚点仅用于局部修改。
+- 先确认待修改的完整范围。同一文件的修改合并到一个 `edits` 数组，全部使用修改前的锚点和列号。遇到冲突先重新读取，再决定如何修改。
+- `write` 创建新文本或填充空文件，例如 `{"files":[{"path":"notes.md","content":"记录"}]}`。`manage` 的 `action` 支持 `mkdir`、`move`、`copy`、`delete`，只在移动和复制时传 `to`。仅删除文本文件或空目录，不覆盖无关修改。

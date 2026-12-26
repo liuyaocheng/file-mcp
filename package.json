@@ -8,7 +8,7 @@
   },
   "files": [
     "dist",
-    "AGENTS.md"
+    "USED.md"
   ],
   "engines": {
     "node": ">=24"

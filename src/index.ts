@@ -5,20 +5,24 @@ import { z } from 'zod';
 import { message, root } from './filesystem.ts';
 import { read } from './hashline.ts';
 import { write, edit } from './edit.ts';
-import { tree, find, manage } from './paths.ts';
+import { tree, find, manage, stat } from './paths.ts';
 import { search } from './search.ts';
 
 const server = new McpServer({ name: 'file-mcp', version: '0.2.0' }, {
-  instructions: 'Workspace ' + root + '. Use these tools for text files. Use native tools only for non-text files. Copy N#hash anchors from read or search into edit. Never copy prefixes into content.'
+  instructions: 'Workspace ' + root + '. Use these tools for text files. Use native tools for non-text content. Copy N#hash anchors from read, search or edit. Never copy prefixes into content.'
 });
 const path = z.string().min(1).max(4096).describe('Workspace-relative path');
 const patterns = z.array(z.string().min(1).max(512)).min(1).max(32)
   .describe('Workspace-relative globs, e.g. **/*.vue');
 const key = z.string().regex(/^[1-9]\d*#[0-9a-f]{4}$/);
 const content = z.string();
-const change = z.strictObject({
-  op: z.enum(['replace','insert_before','insert_after']), start: key, end: key.optional(), content
-});
+const page = {offset:z.int().nonnegative().optional(),limit:z.int().positive().max(2000).optional()};
+const column = z.int().nonnegative().describe('Zero-based Unicode code point offset in the original line');
+const change = z.union([
+  z.strictObject({op:z.literal('replace'),start:key,end:key.optional(),content}),
+  z.strictObject({op:z.enum(['insert_before','insert_after']),start:key,content:content.min(1)}),
+  z.strictObject({op:z.literal('replace_columns'),start:key,column,length:z.int().nonnegative(),content:content.regex(/^[^\r\n]*$/)})
+]);
 const debug = process.env.FILE_MCP_DEBUG === '1';
 
 // Serialize mutations in this process. Readers validate metadata across each read.
@@ -57,35 +61,37 @@ function tool<S extends z.ZodRawShape>(
   );
 }
 
-tool('read', 'Read text files as N#hash|line. Inclusive 1-based ranges, merged per file. Set start=end for long lines. Negative start reads the last N lines. For binary files use native tools.', {
+tool('read', 'Read N#hash|line with inclusive 1-based ranges. Negative start reads the last N lines. For line segments set start=end and column (zero-based Unicode code points), optional length defaults to 4096. Segment anchors support replace_columns.', {
   files: z.array(z.strictObject({
     path,
     start: z.int().min(-2000).refine(n => n !== 0).optional(),
-    end: z.int().positive().optional()
+    end: z.int().positive().optional(),
+    column: column.optional(), length:z.int().positive().max(8192).optional()
   })).min(1).max(32)
 }, read);
 
-tool('tree', 'Show directory structure. Depth 1 lists one level. Default depth 2.', {
-  path: path.optional(), depth: z.int().min(1).max(64).optional()
+tool('tree', 'List directory entries in depth-first order. Default depth 2, limit 300. Offset skips entries, excluding the header.', {
+  path: path.optional(), depth: z.int().min(1).max(64).optional(), ...page
 }, tree);
 
-tool('find', 'Find file paths by glob. For contents use search.', {
-  pattern: patterns, path: path.optional(), limit: z.int().positive().max(2000).optional()
+tool('find', 'Find file paths by glob. Default limit 200. Offset skips matching files.', {
+  pattern: patterns, path: path.optional(), ...page
 }, find);
 
-tool('search', 'Find text lines matching ANY query, literal by default. Results include anchors usable by edit. filesOnly lists paths. offset skips matching lines or files.', {
+tool('stat', 'Get path, type, size in bytes, UTC mtime and octal mode as JSON without reading content.', {path}, stat);
+
+tool('search', 'Find lines matching ANY query, literal by default. Exclude globs take priority over include. Default limit 100. Offset skips matching lines or, with filesOnly, matching files.', {
   queries: z.array(z.string().min(1).max(4096)).min(1).max(64),
   path: path.optional(),
-  include: patterns.optional(),
+  include: patterns.optional(), exclude: patterns.optional(),
   filesOnly: z.boolean().optional(),
-  offset: z.int().nonnegative().optional(),
   regex: z.boolean().optional(),
   ignoreCase: z.boolean().optional(),
   context: z.int().min(0).max(20).optional(),
-  limit: z.int().min(1).max(2000).optional()
+  ...page
 }, search);
 
-tool('edit', 'Edit text by exact N#hash anchors from read/search. Replace start through optional end (inclusive), empty content deletes. Group edits per file using original anchors. Review conflict context before retrying. Omit prefixes from content.', {
+tool('edit', 'Group edits by file using original N#hash anchors. Replace through optional inclusive end, or insert_before/insert_after. For replace_columns use zero-based column and length in Unicode code points within read text. Length 0 inserts, empty content deletes. Review conflicts before retrying.', {
   files: z.array(z.strictObject({ path, edits: z.array(change).min(1).max(500) })).min(1).max(32)
 }, edit, true);
 

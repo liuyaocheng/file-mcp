@@ -3,7 +3,7 @@ import { blocks, stamp, verify, message, rel, root } from './filesystem.ts';
 import { budget, render, type Row, type View } from './hashline.ts';
 import { walk, glob } from './paths.ts';
 
-type Query = {filesOnly?:boolean,offset?:number,queries:string[],path?:string,include?:string[],regex?:boolean,ignoreCase?:boolean,context?:number,limit?:number};
+type Query = {filesOnly?:boolean,offset?:number,queries:string[],path?:string,include?:string[],exclude?:string[],regex?:boolean,ignoreCase?:boolean,context?:number,limit?:number};
 type Match = (line:string)=>boolean;
 function matcher(q:Query): Match {
   if (q.regex) {
@@ -108,7 +108,8 @@ async function run(q:Query) {
       if (truncated || r.value.truncated) {truncated=true;return;}
     }
   }
-  for await (const {dir,file} of walk(q.path)) {
+  const exclude=q.exclude ? glob(q.exclude) : undefined;
+  for await (const {dir,file} of walk(q.path,undefined,exclude)) {
     if (!dir && matchPath(rel(file))) group.push(file);
     // Only the first file can consume the leading offset. Resume parallelism afterwards.
     if (group.length===(skip?1:8)) await flush();

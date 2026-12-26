@@ -6,41 +6,74 @@ export function anchor(n: number, text: string) {
   return n + '#' + createHash('sha256').update(text).digest('hex').slice(0, 4);
 }
 export type Row = [number, string];
-export type View = {file:string, version:string, rows:Row[], note?:string, wide?:Set<number>};
-// Keep only the last observed file identity and exposed anchors, never file contents.
-const seen = new Map<string, {version:string, keys:Set<string>}>();
+type Span = [number,number];
+type Segment = {key:string,from:number,to:number,total:number};
+export type View = {file:string, version:string, rows:Row[], note?:string, wide?:Set<number>, segment?:Segment};
+// A fully displayed line grants a whole-line anchor. A segment grants only its visible columns.
+type Anchors = Map<string,true|Span[]>;
+const seen = new Map<string, {version:string, keys:Anchors}>();
+function rememberSegment(keys:Anchors,{key,from,to}:Segment) {
+  const prior=keys.get(key);
+  if (prior===true) return;
+  const spans:Span[]=[];
+  for (const [a,b] of prior??[]) {
+    if (b<from || a>to) spans.push([a,b]);
+    else { from=Math.min(a,from); to=Math.max(b,to); }
+  }
+  spans.push([from,to]);
+  keys.set(key,spans);
+}
 export function requireAnchor(file:string, key:string, version:string) {
   const obs = seen.get(file);
-  if (!obs || obs.version !== version || !obs.keys.has(key))
+  const visible=obs?.keys.get(key);
+  if (!visible || obs?.version !== version)
     throw Error('VERSION_CONFLICT or unknown anchor ' + key + ': read ' + rel(file) + ' again.');
+  return visible;
 }
 export function render(view: View, max = budget) {
-  const {file, version, rows, note} = view;
+  const {file, version, rows, note, segment} = view;
   const old = seen.get(file);
-  const keys = old?.version === version ? old.keys : new Set<string>();
+  const keys:Anchors = old?.version === version ? old.keys : new Map();
   let clipped = false;
   let out = rel(file) + '\n';
   for (const [n, text] of rows) {
     const wide = view.wide?.has(n);
-    const long = text.length > (wide ? budget - rel(file).length - 150 : 4096);
-    const key = long ? '' : anchor(n, text);
-    const line = long ? n + '|' + text.slice(0,4096) + (wide ? '… [exceeds output budget, not editable]' : '… [TRUNCATED, not editable]') : key + '|' + text;
-    if (out.length + line.length > max - 100) {
+    const long = !segment && text.length > (wide ? budget - rel(file).length - 150 : 4096);
+    const key = segment?.key ?? (long ? '' : anchor(n,text));
+    const line = long ? n + '|' + text.slice(0,4096).replace(/[\uD800-\uDBFF]$/, '') + '… [TRUNCATED, not editable; read start=end='+n+' column=0]' : key + '|' + text;
+    if (out.length + line.length + (segment?160:100) > max) {
       clipped = true;
-      out += '[TRUNCATED] read from line ' + n + '\n';
+      out += '[TRUNCATED] read from line ' + n + (segment?' column='+segment.from:'') + '\n';
       break;
     }
     out += line + '\n';
-    if (!long) keys.add(key);
+    if (segment) {
+      rememberSegment(keys,segment);
+      const {from,to,total}=segment;
+      out+='[SEGMENT] column='+from+' length='+(to-from)+' total='+total+'\n';
+      if (to<total) out+='[LIMIT] continue with column='+to+'\n';
+    } else if (!long) keys.set(key,true);
   }
-  while (keys.size > 10000) keys.delete(keys.values().next().value!);
+  while (keys.size > 10000) keys.delete(keys.keys().next().value!);
   seen.delete(file);
   seen.set(file, {version,keys});
   if (seen.size > 256) seen.delete(seen.keys().next().value!);
   return out + (!clipped && note ? note + '\n' : '');
 }
 
-type Range = {path:string,start?:number,end?:number};
+type Range = {path:string,start?:number,end?:number,column?:number,length?:number};
+
+function segmentView(file:string,version:string,n:number,line:string,column:number,length=4096):View {
+  let total=0, start=line.length, end=line.length;
+  for (let pos=0;pos<line.length;total++) {
+    if (total===column) start=pos;
+    if (total===column+length) end=pos;
+    pos+=line.codePointAt(pos)!>0xffff ? 2 : 1;
+  }
+  if (column>total) throw Error('Column outside line '+n+' (length='+total+')');
+  const segment={key:anchor(n,line),from:column,to:Math.min(total,column+length),total};
+  return {file,version,rows:[[n,line.slice(start,end)]],segment};
+}
 
 async function readRanges(file:string, ranges:Range[]):Promise<View> {
   const version = await stamp(file);
@@ -57,7 +90,13 @@ async function readRanges(file:string, ranges:Range[]):Promise<View> {
       while (index<spans.length && spans[index].end<n) index++;
       const requested = index<spans.length && spans[index].start<=n;
       if (requested || tailSize) {
-        const text = raw.replace(/\r$/, '').slice(0,wide.has(n)?budget:4097);
+        const line=raw.replace(/\r$/, '');
+        if (ranges[0].column!==undefined) {
+          const view=segmentView(file,version,n,line,ranges[0].column,ranges[0].length);
+          await verify(file,version);
+          return view;
+        }
+        const text = line.slice(0,wide.has(n)?budget:4097);
         if (tailSize) tail[(n-1)%tailSize]=[n,text];
         if (requested) {
           if (rows.length>=2000 || length>=budget) {
@@ -86,13 +125,23 @@ async function readRanges(file:string, ranges:Range[]):Promise<View> {
 }
 export async function read({files}:{files:Range[]}) {
   const grouped = new Map<string,Range[]>();
+  const entries:[string,Range[]][]=[];
   for (const r of files) {
+    if (r.column!==undefined || r.length!==undefined) {
+      if (r.column===undefined || !r.start || r.start<1 || r.start!==r.end)
+        throw Error('Segments require start=end and column: '+r.path);
+      entries.push([r.path,[r]]);
+      continue;
+    }
     if (r.end!==undefined && ((r.start??1)<0 || r.end<(r.start??1))) throw Error('Invalid range: '+r.path);
-    const list = grouped.get(r.path)??[];
+    let list=grouped.get(r.path);
+    if (!list) {
+      list=[];
+      grouped.set(r.path,list);
+      entries.push([r.path,list]);
+    }
     list.push(r);
-    grouped.set(r.path,list);
   }
-  const entries = [...grouped.entries()];
   let out = '';
   for (let i=0;i<entries.length;i+=6) {
     const group=entries.slice(i,i+6);

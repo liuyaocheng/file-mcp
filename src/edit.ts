@@ -2,7 +2,8 @@ import { lstat } from 'node:fs/promises';
 import { document, commit, rel, textPath, validText, resolve, missing, stamp, verify, message } from './filesystem.ts';
 import { anchor, requireAnchor, render, budget, type Row } from './hashline.ts';
 
-type Change = {op:'replace'|'insert_before'|'insert_after',start:string,end?:string,content:string};
+type ColumnChange = {op:'replace_columns',start:string,column:number,length:number,content:string};
+type Change = ColumnChange | {op:'replace'|'insert_before'|'insert_after',start:string,end?:string,content:string};
 type Target = {path:string,edits:Change[]};
 
 export async function write({files}:{files:{path:string,content:string}[]}) {
@@ -37,17 +38,37 @@ export async function write({files}:{files:{path:string,content:string}[]}) {
   return done.map(path=>'Wrote '+path).join('\n');
 }
 
+// Walk the original line once, even when several edits target a large string.
+function replaceColumns(line:string, changes:ColumnChange[]) {
+  let pos=0, column=0, result='';
+  function advance(target:number) {
+    while (column<target) {
+      if (pos>=line.length) throw Error('Column outside line');
+      pos+=line.codePointAt(pos)!>0xffff ? 2 : 1;
+      column++;
+    }
+  }
+  for (const change of changes.sort((a,b)=>a.column-b.column || a.length-b.length)) {
+    if (change.column<column) throw Error('Overlapping column edits');
+    const from=pos;
+    advance(change.column);
+    result+=line.slice(from,pos)+change.content;
+    advance(change.column+change.length);
+  }
+  return result+line.slice(pos);
+}
 async function prepare({path,edits}:Target) {
   const file = await resolve(path);
   const doc = await document(file);
   const eol = doc.text.match(/\r?\n/)?.[0] ?? '\n';
   const finalNewline = doc.text.endsWith('\n');
   const original = doc.text.split(/(?<=\n)/);
-  function index(key:string) {
+  function index(key:string, changes?:ColumnChange[]) {
     const n = Number(key.split('#')[0]);
     const line = original[n-1];
+    let visible;
     try {
-      requireAnchor(file,key,doc.version);
+      visible=requireAnchor(file,key,doc.version);
       if (line === undefined || anchor(n,line.replace(/\r?\n$/, '')) !== key) throw Error('Mismatch');
     } catch {
       const center = Math.min(n,original.length);
@@ -56,27 +77,55 @@ async function prepare({path,edits}:Target) {
       throw Error('[VERSION_CONFLICT] '+key+' is stale or unknown. Review before retrying.\n'+
         render({file,version:doc.version,rows,note:rows.length?'':'[EMPTY] use write'}));
     }
+    if (visible!==true) {
+      if (!changes) throw Error('Segment anchor requires replace_columns');
+      for (const {column,length} of changes) {
+        if (!visible.some(([from,to])=>from<=column && column+length<=to))
+          throw Error('Read the requested columns before editing '+key);
+      }
+    }
     return n-1;
   }
-  const ops = edits.map(({op,start,end,content})=>{
-    const at = index(start);
-    if (op === 'replace') {
-      const to = end ? index(end)+1 : at+1;
-      if (to<=at) throw Error('Reversed edit range');
-      return {from:at,to,content};
+  const ops:{from:number,to:number,content:string,partial?:boolean}[]=[];
+  const columns=new Map<string,ColumnChange[]>();
+  for (const change of edits) {
+    if (change.op==='replace_columns') {
+      const group=columns.get(change.start)??[];
+      group.push(change);
+      columns.set(change.start,group);
+      continue;
     }
-    if (end || !content) throw Error('Insert requires non-empty content and start only');
-    const from = op==='insert_before' ? at : at+1;
-    return {from,to:from,content};
-  }).sort((a,b)=>a.from-b.from || a.to-b.to);
+    const {op,start,end,content}=change;
+    const at=index(start);
+    if (op==='replace') {
+      const to=end ? index(end)+1 : at+1;
+      if (to<=at) throw Error('Reversed edit range');
+      ops.push({from:at,to,content});
+    } else {
+      const from=op==='insert_before' ? at : at+1;
+      ops.push({from,to:from,content});
+    }
+  }
+  for (const [key,changes] of columns) {
+    const from=index(key,changes);
+    const line=original[from].replace(/\r?\n$/, '');
+    ops.push({from,to:from+1,content:replaceColumns(line,changes),partial:true});
+  }
+  ops.sort((a,b)=>a.from-b.from || a.to-b.to);
   const output:string[] = [];
   const rows:Row[] = [];
   let cursor = 0, added = 0, removed = 0;
-  for (const {from,to,content} of ops) {
+  for (const {from,to,content,partial} of ops) {
     if (from<cursor) throw Error('Overlapping edit ranges in ' + rel(file));
     while (cursor<from) output.push(original[cursor++]);
     removed += to-from;
     cursor = to;
+    if (partial) {
+      if (rows.length<30) rows.push([output.length+1,content]);
+      output.push(content+(original[from].match(/\r?\n$/)?.[0]??''));
+      added++;
+      continue;
+    }
     if (!content) continue;
     const lines = content.replace(/\r?\n$/, '').split(/\r?\n/);
     added += lines.length;

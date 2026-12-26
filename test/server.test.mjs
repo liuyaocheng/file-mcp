@@ -27,8 +27,8 @@ const keys = s=>s.match(/^\d+#[0-9a-f]{4}/gm)??[];
 const replace = (start,content,end)=>({op:'replace',start,content,end});
 const actual = path=>readFile(join(root,path),'utf8');
 
-test('stdio exposes exactly seven tools',async()=>{
-  assert.deepEqual((await client.listTools()).tools.map(t=>t.name).sort(),['edit','find','manage','read','search','tree','write']);
+test('stdio exposes the eight workspace tools',async()=>{
+  assert.deepEqual((await client.listTools()).tools.map(t=>t.name).sort(),['edit','find','manage','read','search','stat','tree','write']);
 });
 test('omitting the workspace argument confines the server to its working directory',async t=>{
   const cwd = await mkdtemp(join(root,'cwd-'));
@@ -201,4 +201,119 @@ test('literal searches support UTF-16, split UTF-8 and skip binary content',asyn
   await writeFile(join(root,path,'bin'),Buffer.from('你好\0'));
   await write(path+'/stream','a'.repeat(131069)+'\n你好\n'+'b\n'.repeat(70000));
   const s=await call('search',{path,queries:['你好']});assert.match(s,/2 matching lines in 2 files/);
+});
+
+test('tree and find page only visible entries and detect exact last pages',async()=>{
+  const path='listing';
+  await write(path+'/a/a.txt','hello');await write(path+'/b.txt','hello');await write(path+'/c.md','hi');
+  await write(path+'/dist/hidden.txt','hello');
+  for(const [tool,args,expected] of [
+    ['tree',{path,depth:2},['  a/','    a.txt','  b.txt','  c.md']],
+    ['find',{path,pattern:['**/*.txt']},['listing/a/a.txt','listing/b.txt']]
+  ]) {
+    const limit=expected.length/2;
+    const header=tool==='tree'?path+'\n':'';
+    assert.equal(await call(tool,{...args,limit}),header+expected.slice(0,limit).join('\n')+'\n[LIMIT] continue with offset='+limit);
+    assert.equal(await call(tool,{...args,limit,offset:limit}),header+expected.slice(limit).join('\n')+'\n');
+    assert.doesNotMatch(await call(tool,{...args,offset:expected.length}),/LIMIT|\.txt/);
+    await call(tool,{...args,limit:0},true);
+    await call(tool,{...args,offset:-1},true);
+  }
+  assert.doesNotMatch(await call('tree',{path,depth:1,limit:3}),/a\.txt|LIMIT/);
+});
+test('search excludes workspace globs before counting lines or files',async()=>{
+  const path='filtered';
+  for(const name of ['a.js','b.test.js','c.js','nested/d.js','z.txt']) await write(path+'/'+name,'match');
+  for(const flags of [{},{regex:true,filesOnly:true}]) {
+    const q={path,queries:['match'],include:['**/*.js'],exclude:['**/*.test.js','filtered/nested/**'],limit:1,...flags};
+    assert.match(await call('search',q),/filtered\/a\.js[\s\S]*offset=1/);
+    const last=await call('search',{...q,offset:1});
+    assert.match(last,/filtered\/c\.js/);assert.doesNotMatch(last,/LIMIT|test\.js|nested/);
+  }
+  assert.match(await call('search',{path:path+'/a.js',queries:['match'],exclude:['filtered/a.js']}),/^0 matching/);
+});
+test('stat reads metadata without opening content and respects path boundaries',async()=>{
+  const path='metadata/data';await write(path,'你好');
+  const info=JSON.parse(await call('stat',{path}));
+  assert.equal(info.path,path);assert.equal(info.type,'file');assert.equal(info.size,6);
+  assert.match(info.mode,/^0[0-7]{3}$/);assert.ok(Number.isFinite(Date.parse(info.mtime)));
+  assert.equal(JSON.parse(await call('stat',{path:'metadata'})).type,'directory');
+  await writeFile(join(root,'metadata/raw.png'),Buffer.from([0,1]));
+  assert.equal(JSON.parse(await call('stat',{path:'metadata/raw.png'})).size,2);
+  await symlink(root,join(root,'metadata/link'),'dir');
+  for(const path of ['metadata/link','.git','../outside','metadata/missing']) await call('stat',{path},true);
+});
+const part=(start,column,length,content)=>({op:'replace_columns',start,column,length,content});
+test('read long lines by code point and edit multiple original columns safely',async()=>{
+  const path='giant.txt', prefix='a'.repeat(140000), line=prefix+'🙂中文🚀end';
+  await write(path,'head\r\n'+line+'\r\ntail');
+  const slice=column=>read(path,{start:2,end:2,column,length:3});
+  const first=await slice(140000), [key]=keys(first);
+  assert.match(first,/2#\w+\|🙂中文\n/);assert.match(first,/column=140003/);
+  assert.doesNotMatch(first,/🚀/);assert.ok(first.length<300);
+  await edit(path,[replace(key,'erase unseen text')],true);
+  await edit(path,[part(key,0,1,'X')],true);
+  const next=await slice(140003),last=await slice(140006);
+  assert.equal(keys(next)[0],key);assert.match(next,/\|🚀en\n/);assert.match(last,/\|d\n/);
+  assert.doesNotMatch(last,/LIMIT/);
+  await edit(path,[part(key,140001,2,'X'),part(key,140002,1,'Y')],true);
+  await edit(path,[part(key,140006,2,'X')],true);
+  assert.equal(await actual(path),'head\r\n'+line+'\r\ntail');
+  const [head]=keys(await read(path,{start:1,end:1}));
+  await edit(path,[part(key,140007,0,'!'),part(key,140001,3,'好'),part(key,140004,1,''),replace(head,'HEAD')]);
+  assert.equal(await actual(path),'HEAD\r\n'+prefix+'🙂好nd!\r\ntail');
+  await edit(path,[part(key,140000,1,'stale')],true);
+});
+test('column validation, overlap and empty line handling',async()=>{
+  const path='cols.txt';await write(path,'🙂hi\nend\n');
+  const [a,b]=keys(await read(path));
+  await edit(path,[part(a,1,1,'x'),replace(a,'whole')],true);
+  await edit(path,[part(a,2,2,'bad')],true);
+  await edit(path,[part(a,0,1,'\n')],true);
+  await call('read',{files:[{path,start:1,end:2,column:0}]},true);
+  await call('read',{files:[{path,start:1,end:1,column:-1}]},true);
+  await edit(path,[part(a,0,3,''),part(b,0,0,'!')]);
+  assert.equal(await actual(path),'\n!end\n');
+});
+test('tree and find resume at the first omitted entry when the output budget fills',async()=>{
+  const path='many';
+  await call('manage',{action:'mkdir',path});
+  const names=Array.from({length:240},(_,i)=>String(i).padStart(3,'0')+'x'.repeat(210));
+  for (let i=0;i<names.length;i+=20)
+    await Promise.all(names.slice(i,i+20).map(name=>writeFile(join(root,path,name),'')));
+  for (const tool of ['tree','find']) {
+    const q=tool==='tree'?{path,limit:500}:{path,pattern:['many/*'],limit:500};
+    const first=await call(tool,q);
+    const offset=Number(first.match(/\[LIMIT\] continue with offset=(\d+)$/)?.[1]);
+    assert.ok(first.length<=48*1024 && offset>0 && offset<names.length);
+    const rest=await call(tool,{...q,offset});
+    assert.doesNotMatch(rest,/LIMIT/);
+    const entries=s=>s.split('\n').filter(row=>row.includes('xxx')).map(row=>row.slice(-213));
+    assert.equal(entries(first).length,offset);
+    assert.deepEqual([...entries(first),...entries(rest)],names);
+  }
+});
+test('segment reads reach beyond 8 MiB and preserve the untouched text',async()=>{
+  const path='bundle.txt', prefix='x'.repeat(8*1024*1024+100);
+  await writeFile(join(root,path),prefix+'🌏end');
+  const result=await read(path,{start:1,end:1,column:prefix.length});
+  assert.match(result,/\|🌏end\n/);assert.doesNotMatch(result,/LIMIT/);
+  await edit(path,[part(keys(result)[0],prefix.length,1,'你')]);
+  assert.ok(await actual(path)===prefix+'你end');
+});
+test('batch segments keep gaps private and preserve BOM and mixed line endings',async()=>{
+  const path='data.txt',file=join(root,path);
+  const bytes=s=>Buffer.from('\ufefffirst\n'+s+'\r\nlast','utf16le');
+  await writeFile(file,bytes('A🙂中文'));
+  const segment=(column,length)=>({path,start:2,end:2,column,length});
+  const result=await call('read',{files:[segment(1,2),segment(4,1),{path,start:1,end:1}]});
+  assert.match(result,/\|🙂中\n\[SEGMENT\] column=1 length=2 total=4/);
+  assert.match(result,/column=4 length=0 total=4/);
+  const [key]=keys(result);
+  await edit(path,[part(key,2,2,'bad')],true);
+  await edit(path,[part(key,2,1,'国')]);
+  assert.deepEqual(await readFile(file),bytes('A🙂国文'));
+  assert.match(await read(path,segment(5,1)),/Column outside line/);
+  await call('read',{files:[segment(0,8193)]},true);
+  await call('read',{files:[{path,start:2,end:2,length:1}]},true);
 });

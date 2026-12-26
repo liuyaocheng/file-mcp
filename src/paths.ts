@@ -27,8 +27,9 @@ export function glob(patterns?:string[]) {
   return patterns ? picomatch(patterns,{dot:true,noext:true,nonegate:true}) : ()=>true;
 }
 type Entry = {file:string,dir:boolean,level:number};
-export async function* walk(input='.', depth=256):AsyncGenerator<Entry> {
+export async function* walk(input='.', depth=256, exclude?:(path:string)=>boolean):AsyncGenerator<Entry> {
   const base = await resolve(input);
+  if (exclude?.(rel(base))) return;
   if ((await lstat(base)).isFile()) { yield {file:base,dir:false,level:1}; return; }
   async function* descend(dir:string,level:number,inherited:Rule[]):AsyncGenerator<Entry> {
     const rules = await rulesFor(dir,inherited);
@@ -38,7 +39,7 @@ export async function* walk(input='.', depth=256):AsyncGenerator<Entry> {
       const folder = item.isDirectory();
       if (privateName(item.name) || (folder ? skipped.has(item.name) : !item.isFile())) continue;
       const file = path.join(dir,item.name);
-      if (hidden(file,folder,rules)) continue;
+      if (exclude?.(rel(file)) || hidden(file,folder,rules)) continue;
       yield {file,dir:folder,level};
       if (folder && level<depth) yield* descend(file,level+1,rules);
     }
@@ -50,23 +51,37 @@ export async function* walk(input='.', depth=256):AsyncGenerator<Entry> {
   }
   yield* descend(base,1,rules);
 }
-export async function tree({path:base='.',depth=2}) {
-  let out = base + '\n', n=0;
-  for await (const {file,dir,level} of walk(base,depth)) {
-    if (++n>300 || out.length>=budget) return out+'[TRUNCATED] choose a narrower path';
-    out += '  '.repeat(level)+path.basename(file)+(dir?'/':'')+'\n';
-  }
-  return out;
-}
-export async function find({pattern,path:base,limit=200}:{pattern:string[],path?:string,limit?:number}) {
-  const matches = glob(pattern);
-  let out = '', n=0;
-  for await (const {file,dir} of walk(base)) {
-    if (dir || !matches(rel(file))) continue;
-    if (++n>limit || out.length>=budget) return out+'[TRUNCATED] narrow pattern or path';
-    out += rel(file)+'\n';
+type Page = {path?:string,offset?:number,limit?:number};
+async function list(entries:AsyncIterable<Entry>, offset:number, limit:number, header:string, format:(entry:Entry)=>string|undefined) {
+  let out=header, skipped=0, shown=0;
+  for await (const entry of entries) {
+    const line=format(entry);
+    if (line===undefined) continue;
+    if (skipped<offset) { skipped++; continue; }
+    if (shown>=limit || out.length+line.length+64>budget)
+      return out+'[LIMIT] continue with offset='+(offset+shown);
+    out+=line+'\n';
+    shown++;
   }
   return out || 'No files found';
+}
+export function tree({path:base='.',depth=2,offset=0,limit=300}:Page & {depth?:number}) {
+  return list(walk(base,depth),offset,limit,base+'\n',({dir,file,level})=>
+    '  '.repeat(level)+path.basename(file)+(dir?'/':''));
+}
+export function find({pattern,path:base,offset=0,limit=200}:Page & {pattern:string[]}) {
+  const matches=glob(pattern);
+  return list(walk(base),offset,limit,'',({dir,file})=>{
+    if (dir) return;
+    const name=rel(file);
+    if (matches(name)) return name;
+  });
+}
+export async function stat({path:input}:{path:string}) {
+  const file=await resolve(input);
+  const info=await lstat(file);
+  return JSON.stringify({path:rel(file),type:info.isDirectory()?'directory':'file',size:info.size,
+    mtime:info.mtime.toISOString(),mode:(info.mode & 0o7777).toString(8).padStart(4,'0')});
 }
 
 type Action = {action:'mkdir'|'delete',path:string}|{action:'move'|'copy',path:string,to:string};

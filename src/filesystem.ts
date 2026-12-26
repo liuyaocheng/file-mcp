@@ -91,9 +91,10 @@ export async function* chunks(file: string, needles?: Buffer[]) {
 export async function* blocks(file: string, needles?: Buffer[]) {
   let rest = '';
   for await (const chunk of chunks(file,needles)) {
-    const lines = (rest + chunk).split('\n');
+    const lines = chunk.split('\n');
+    if (rest) lines[0]=rest+lines[0];
     rest = lines.pop()!;
-    if (rest.length > 8 * 1024 * 1024) throw Error('Line exceeds 8 MiB characters');
+    if (rest.length > 32 * 1024 * 1024) throw Error('Line exceeds 32 Mi UTF-16 code units');
     yield lines;
   }
   if (rest) yield [rest];
