@@ -3,7 +3,7 @@ import path from 'node:path';
 import { isUtf8 } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 
-export const root = await fs.realpath(process.argv[2] ?? '.');
+export const root = await fs.realpath(process.argv[2] ?? process.cwd());
 if (!(await fs.stat(root)).isDirectory()) throw Error('Expected a workspace directory');
 export const rel = (file: string) => path.relative(root, file).split(path.sep).join('/') || '.';
 export const message = (err: unknown) => err instanceof Error ? err.message : String(err);

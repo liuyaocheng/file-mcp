@@ -12,17 +12,22 @@ npm run build
 npm test
 ```
 
-客户端应当启动 `node /绝对路径/file-mcp/dist/index.js /目标项目的绝对路径`。第二个路径是允许访问的工作区，省略时采用进程当前目录。服务等待 MCP 客户端通过 stdin 发送请求，不会打印启动横幅。每个项目使用独立的服务进程。
+**工作区目录可选。** 每个服务进程只访问一个工作区，启动时确定其根目录。
 
-### Codex 示例
+- 省略目录时，运行 `node /绝对路径/file-mcp/dist/index.js`。服务使用启动时的当前工作目录（`process.cwd()`）。请确认客户端从目标项目目录启动服务。
+- 显式指定目录时，运行 `node /绝对路径/file-mcp/dist/index.js /目标项目的绝对路径`。指定的目录优先，目录不存在或指向普通文件时启动失败。
+
+两种方式都禁止通过 `..` 访问工作区外的路径，也禁止访问工作区内的符号链接。服务等待 MCP 客户端通过 stdin 发送请求，不会打印启动横幅。
+
+### Codex 示例（使用当前工作目录）
 
 ```toml
 [mcp_servers.file_mcp]
 command = "node"
-args = ["/Users/sirius/Code/demo/file-mcp/dist/index.js", "/Users/sirius/Code/demo/file-mcp"]
+args = ["/Users/sirius/Code/demo/file-mcp/dist/index.js"]
 ```
 
-### 支持 mcpServers 的客户端示例
+### 支持 mcpServers 的客户端示例（指定工作区）
 
 ```json
 {
@@ -35,7 +40,7 @@ args = ["/Users/sirius/Code/demo/file-mcp/dist/index.js", "/Users/sirius/Code/de
 }
 ```
 
-示例对本项目本身生效。接入其他项目时修改 args 的第二项。把 [AGENTS.md](AGENTS.md) 的内容合并到目标 Agent 的项目指令或全局提示词中，保留已有规则。重启对应客户端后，用 tree 查看根目录，核对实际工作区。工具名可能由宿主添加服务名前缀。
+两种配置都可以在 `args` 的第二项指定工作区，也可以省略该项。把 [AGENTS.md](AGENTS.md) 的内容合并到目标 Agent 的项目指令或全局提示词中，保留已有规则。重启对应客户端后，用 tree 查看根目录，核对实际工作区。工具名可能由宿主添加服务名前缀。
 
 **访问边界**  提示词指导模型选择工具。若需强制执行，宿主还要限制内置通用读写、命令执行和其他文件工具，只为适用的非文本工具放行。服务无法替宿主禁用工具，也无法保证模型一定会切换工具。请在可信的本地工作区使用，避免其他进程同时替换路径或修改同一文件。
 

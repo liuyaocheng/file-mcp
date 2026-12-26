@@ -8,10 +8,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 const root = await mkdtemp(join(tmpdir(),'file-mcp-'));
+const entry = fileURLToPath(new URL('../dist/index.js',import.meta.url));
 const client = new Client({name:'integration',version:'1'});
 before(async()=>{
-  await client.connect(new StdioClientTransport({command:process.execPath,
-    args:[fileURLToPath(new URL('../dist/index.js',import.meta.url)),root]}));
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[entry,root]}));
 });
 after(async()=>{await client.close();await rm(root,{recursive:true,force:true});});
 async function call(name,args,fail=false) {
@@ -29,6 +29,25 @@ const actual = path=>readFile(join(root,path),'utf8');
 
 test('stdio exposes exactly seven tools',async()=>{
   assert.deepEqual((await client.listTools()).tools.map(t=>t.name).sort(),['edit','find','manage','read','search','tree','write']);
+});
+test('omitting the workspace argument confines the server to its working directory',async t=>{
+  const cwd = await mkdtemp(join(root,'cwd-'));
+  const local = new Client({name:'default-workspace',version:'1'});
+  t.after(async()=>{
+    await local.close();
+    await rm(cwd,{recursive:true,force:true});
+  });
+  await symlink(root,join(cwd,'parent'),'dir');
+  await local.connect(new StdioClientTransport({command:process.execPath,args:[entry],cwd}));
+  const writeLocal = path=>local.callTool({name:'write',arguments:{files:[{path,content:'local'}]}});
+  const result = await writeLocal('inside.txt');
+  assert.ok(!result.isError,result.content[0].text);
+  assert.equal(await readFile(join(cwd,'inside.txt'),'utf8'),'local');
+  for (const path of ['../outside.txt','parent/outside.txt']) {
+    const denied = await writeLocal(path);
+    assert.equal(denied.isError,true,path);
+  }
+  await assert.rejects(actual('outside.txt'),{code:'ENOENT'});
 });
 test('search to edit on Vue and Java, with overlapping contexts',async()=>{
   await write('src/App.vue','<template>\n  你好\n</template>\n');
@@ -150,7 +169,30 @@ test('pagination and filesOnly agree across search paths and regex workers',asyn
     assert.deepEqual(s.match(/hit\d/g),['hit3','hit1','hit2']);assert.match(s,/offset=5/);
     const list=await call('search',{...q,filesOnly:true,limit:1,offset:1});
     assert.match(list,/pages\/b/);assert.doesNotMatch(list,/hit|pages\/[ac]/);assert.match(list,/offset=2/);
+    const last=await call('search',{...q,limit:3,offset:6});
+    assert.deepEqual(last.match(/hit\d/g),['hit1','hit2','hit3']);
+    assert.doesNotMatch(last,/\[LIMIT\]/);
+    const lastFile=await call('search',{...q,filesOnly:true,limit:1,offset:2});
+    assert.equal(lastFile,'pages/c\n1 matching files');
     assert.doesNotMatch(await call('search',{...q,offset:9}),/LIMIT/);
+  }
+});
+test('search only offers another page for an extra match, even across batches',async()=>{
+  const path='full-page';
+  await call('write',{files:Array.from({length:9},(_,i)=>({
+    path:path+'/'+i,content:i===8?'next':'hit\nafter\ntail'
+  }))});
+  const single={path:path+'/0',limit:1,context:1};
+  const first=await call('search',{...single,queries:['hit']});
+  assert.doesNotMatch(first,/\[LIMIT\]|tail/);
+  assert.equal(await call('search',{...single,queries:['hit','tail']}),first+'\n[LIMIT] continue with offset=1');
+  for(const filesOnly of [false,true]) {
+    const q={path,limit:8,context:1,filesOnly};
+    const full=await call('search',{...q,queries:['hit']});
+    assert.doesNotMatch(full,/\[LIMIT\]|tail/);
+    if(!filesOnly) assert.equal(full.match(/\|after/g).length,8);
+    const more=await call('search',{...q,queries:['hit','next']});
+    assert.equal(more,full+'\n[LIMIT] continue with offset=8');
   }
 });
 test('literal searches support UTF-16, split UTF-8 and skip binary content',async()=>{

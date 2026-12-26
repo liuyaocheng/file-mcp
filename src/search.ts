@@ -26,7 +26,6 @@ async function scan(file:string, test:Match, q:Query, skip:number, limit:number,
     for (const raw of lines) {
       const line=raw.endsWith('\r')?raw.slice(0,-1):raw;
       n++;
-      if (matches.length===limit && n>last+context) {truncated=true;break scan;}
       if (test(line)) {
         if (skip>0) {
           skip--;
@@ -34,20 +33,21 @@ async function scan(file:string, test:Match, q:Query, skip:number, limit:number,
           prev.length=0;
           continue;
         }
-        if (matches.length>=limit) {truncated=true;break scan;}
+        // A full page still needs one more match to confirm a continuation.
+        if (matches.length>=limit || length>=budget) {truncated=true;break scan;}
         matches.push(n);
         if (q.filesOnly) break scan;
         for (const row of prev) add(row);
         prev.length=0;
         last=n;
         add([n,line.slice(0,4097)]);
-        if (matches.length===limit && !context) {truncated=true;break scan;}
-      } else if (last && n<=last+context) add([n,line.slice(0,4097)]);
-      else if (context) {
-        prev.push([n,line.slice(0,4097)]);
-        if (prev.length>context) prev.shift();
+      } else if (context && length<budget) {
+        if (last && n<=last+context) add([n,line.slice(0,4097)]);
+        else if (matches.length<limit) {
+          prev.push([n,line.slice(0,4097)]);
+          if (prev.length>context) prev.shift();
+        }
       }
-      if (length>=budget) {truncated=true;break scan;}
     }
   }
   await verify(file,version);
@@ -73,7 +73,9 @@ async function run(q:Query) {
       }
       const {file,version,matches,rows}=r.value;
       skip=r.value.skip;
-      if (!matches.length) continue;
+      // With zero slots left, scan reports the first match without storing it.
+      if (!matches.length && !r.value.truncated) continue;
+      if (hits>=limit) {truncated=true;return;}
       remaining-=rel(file).length+1;
       if (remaining<0) {truncated=true;return;}
       if (q.filesOnly) {
@@ -103,7 +105,7 @@ async function run(q:Query) {
           views.push({file,version,rows:shown});
         }
       }
-      if (truncated || r.value.truncated || hits>=limit) {truncated=true;return;}
+      if (truncated || r.value.truncated) {truncated=true;return;}
     }
   }
   for await (const {dir,file} of walk(q.path)) {
